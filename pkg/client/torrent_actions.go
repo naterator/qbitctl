@@ -163,23 +163,16 @@ func (a *App) AddSearchResultWithOptions(id int64, options AddTorrentOptions) er
 		}
 		return a.addTorrentURL(target.URL, normalized, "")
 	}
+	if a.compatibilitySource == compatibilitySourceDisk {
+		// An upgrade or rollback can change both the download endpoint and
+		// its URL encoding. Use the server version from this session.
+		if err := a.refreshCompatibility(); err != nil {
+			return err
+		}
+	}
 	version, err := a.fetchAppVersion()
 	if err != nil {
 		return err
-	}
-	if a.compatibilitySource == compatibilitySourceDisk && compareDottedVersion(version, "5.2.0") < 0 {
-		// A cached legacy version can outlive a server upgrade. Check before
-		// choosing the legacy download path or rejecting add-time options.
-		if err := a.refreshCompatibility(); err != nil {
-			return err
-		}
-		version = a.appVersion
-	}
-	if a.compatibilitySource == compatibilitySourceDisk && (normalized.SkipCheckingSet || normalized.ShareLimitsMode != "") {
-		if err := a.refreshCompatibility(); err != nil {
-			return err
-		}
-		version = a.appVersion
 	}
 	if err := validateAddTorrentOptionsForVersion(normalized, version); err != nil {
 		return err
@@ -187,7 +180,7 @@ func (a *App) AddSearchResultWithOptions(id int64, options AddTorrentOptions) er
 	if compareDottedVersion(version, "5.2.0") >= 0 {
 		// The newer Web UI cancels its pending plugin download when the
 		// session logs out. Fetch metadata first so add completes in-session.
-		if err := a.waitForSearchMetadata(target); err != nil {
+		if err := a.waitForSearchMetadata(target, version); err != nil {
 			return codedErrWrapf(ExitActionFail, err, "Failed to fetch metadata for search result %d: %v", id, err)
 		}
 		return a.addTorrentURLForVersion(target.URL, normalized, target.Plugin, version)
@@ -205,13 +198,16 @@ func (a *App) AddSearchResultWithOptions(id int64, options AddTorrentOptions) er
 	return nil
 }
 
-func (a *App) waitForSearchMetadata(target cachedSearchTarget) error {
+func (a *App) waitForSearchMetadata(target cachedSearchTarget, version string) error {
 	ctx, cancel := context.WithTimeout(a.context(), 60*time.Second)
 	defer cancel()
 	poll := time.NewTicker(250 * time.Millisecond)
 	defer poll.Stop()
-	// The metadata endpoint percent-decodes source after parsing the form.
-	source := strings.ReplaceAll(url.QueryEscape(target.URL), "+", "%20")
+	source := target.URL
+	if compareDottedVersion(version, "5.3.1") < 0 {
+		// Older servers percent-decode source again after parsing the form.
+		source = strings.ReplaceAll(url.QueryEscape(source), "+", "%20")
+	}
 	params := url.Values{"source": {source}, "downloader": {target.Plugin}}
 	for {
 		_, status, err := a.client.requestWithStatusContext(ctx, http.MethodPost, "/api/v2/torrents/fetchMetadata", params)

@@ -257,6 +257,52 @@ func TestAddSearchResultUsesMetadataBeforeAdd(t *testing.T) {
 	}
 }
 
+func TestAddSearchResultMetadataEncodingAcrossServerVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		serverVersion string
+		cachedVersion string
+		legacyDecode  bool
+	}{
+		{name: "5.3.1", serverVersion: "v5.3.1"},
+		{name: "upgrade", serverVersion: "v5.3.1", cachedVersion: "v5.3.0"},
+		{name: "rollback", serverVersion: "v5.3.0", cachedVersion: "v5.3.1", legacyDecode: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, _, transport, id, source, plugin := setupSearchAddTest(t, tc.serverVersion, []int{http.StatusOK})
+			if tc.cachedVersion != "" {
+				app.appVersion, app.apiVersion = tc.cachedVersion, "2.11.0"
+				app.compatibilitySource = compatibilitySourceDisk
+			}
+
+			if err := app.AddSearchResult(id); err != nil {
+				t.Fatalf("AddSearchResult: %v", err)
+			}
+			if app.appVersion != tc.serverVersion {
+				t.Fatalf("app version = %q, want current version %q", app.appVersion, tc.serverVersion)
+			}
+			if len(transport.metadataForms) != 1 || len(transport.addForms) != 1 {
+				t.Fatalf("want one metadata and one add request, got %v", transport.paths)
+			}
+			metadata := transport.metadataForms[0].Get("source")
+			if tc.legacyDecode {
+				var err error
+				metadata, err = url.PathUnescape(metadata)
+				if err != nil {
+					t.Fatalf("decode legacy metadata source: %v", err)
+				}
+			}
+			if metadata != source || transport.metadataForms[0].Get("downloader") != plugin {
+				t.Errorf("metadata source and plugin = %q, %q, want %q, %q",
+					metadata, transport.metadataForms[0].Get("downloader"), source, plugin)
+			}
+			if got := transport.addForms[0].Get("urls"); got != metadata {
+				t.Errorf("add URL = %q, want metadata source %q", got, metadata)
+			}
+		})
+	}
+}
+
 func TestAddSearchResultWithOptionsSendsOptions(t *testing.T) {
 	app, _, transport, id, _, _ := setupSearchAddTest(t, "5.3.0", []int{http.StatusOK})
 	ratio := 1.5

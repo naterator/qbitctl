@@ -28,7 +28,7 @@ from xml.etree import ElementTree
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from record_demo import ALPHA, BRAVO, Fixture, torrent  # noqa: E402
+from record_demo import ALPHA, BRAVO, SEARCH_PLUGINS, Fixture, torrent  # noqa: E402
 
 
 WIDTH = 112
@@ -208,6 +208,8 @@ def make_fixture():
         ],
         search_results={"cancel me": []},
         search_jobs={},
+        search_plugins=[plugin.copy() for plugin in SEARCH_PLUGINS],
+        plugin_toggles=[],
         search_running=True,
         deleted_jobs=[],
         deleted_torrents=[],

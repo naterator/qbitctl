@@ -169,7 +169,7 @@ func TestSearchPluginPickerSetsNextSearchWithoutChangingResults(t *testing.T) {
 		t.Fatalf("provider picker title = %q, want Choose search provider", m.dialog.title)
 	}
 	frame := m.View().Content
-	if !strings.Contains(frame, "Jackett") || !strings.Contains(frame, "enter") || !strings.Contains(frame, "select") {
+	if !strings.Contains(frame, "Jackett") || !strings.Contains(frame, "enter") || !strings.Contains(frame, "space") || !strings.Contains(frame, "toggle") {
 		t.Fatalf("provider picker frame omitted provider list/footer: %q", frame)
 	}
 	var selected int
@@ -203,7 +203,7 @@ func TestSearchPluginPickerSetsNextSearchWithoutChangingResults(t *testing.T) {
 	}
 }
 
-func TestSearchPluginPickerOrdersAndSkipsDisabledProviders(t *testing.T) {
+func TestSearchPluginPickerOrdersAndHighlightsDisabledProviders(t *testing.T) {
 	m := newModel(t.Context(), nil)
 	m.page = searchPage
 	m.searchPlugins = []searchPluginInfo{
@@ -228,30 +228,33 @@ func TestSearchPluginPickerOrdersAndSkipsDisabledProviders(t *testing.T) {
 		t.Fatalf("starting selection = row %d, provider %q", m.dialog.selected, m.searchPlugin)
 	}
 	m.update(tea.KeyPressMsg{Code: tea.KeyUp})
-	if m.dialog.selected != 3 {
-		t.Fatalf("wrap up landed on row %d, want last enabled row", m.dialog.selected)
+	if m.dialog.selected != 5 {
+		t.Fatalf("wrap up landed on row %d, want last disabled row", m.dialog.selected)
 	}
 	m.update(tea.KeyPressMsg{Code: tea.KeyDown})
 	if m.dialog.selected != 0 {
 		t.Fatalf("wrap down landed on row %d, want default group", m.dialog.selected)
 	}
 	m.update(tea.KeyPressMsg{Code: tea.KeyPgDown})
-	if m.dialog.selected != 3 {
-		t.Fatalf("page down landed on row %d, want last enabled row", m.dialog.selected)
+	if m.dialog.selected != 5 {
+		t.Fatalf("page down landed on row %d, want last disabled row", m.dialog.selected)
 	}
-	m.dialog.selected = 4
+	m.update(tea.KeyPressMsg{Code: tea.KeyUp})
+	if frame := m.dialogView(80, 24); !strings.Contains(frame, "› Alpha · d · disabled") {
+		t.Fatalf("disabled provider is not visibly highlighted: %q", frame)
+	}
 	m.update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	if m.dialog == nil || m.searchPlugin != client.DefaultSearchPlugins {
+	if m.dialog == nil || m.searchPlugin != client.DefaultSearchPlugins || !strings.Contains(m.dialog.status, "Press Space") {
 		t.Fatal("Enter accepted a disabled provider")
 	}
 	m.searchPlugin = "d"
 	m.openSearchPluginPicker()
-	if m.dialog.selected != 0 {
-		t.Fatal("picker opened with a disabled provider highlighted")
+	if m.dialog.items[m.dialog.selected].action != "d" {
+		t.Fatal("picker did not highlight the current provider")
 	}
 }
 
-func TestSearchPluginPickerCanBrowseLongDisabledTail(t *testing.T) {
+func TestSearchPluginPickerCanHighlightLastDisabledProvider(t *testing.T) {
 	m := newModel(t.Context(), nil)
 	m.page = searchPage
 	m.height = 12
@@ -265,16 +268,16 @@ func TestSearchPluginPickerCanBrowseLongDisabledTail(t *testing.T) {
 	for range 5 {
 		m.update(tea.KeyPressMsg{Code: tea.KeyPgDown})
 	}
-	if frame := m.dialogView(80, m.height); !strings.Contains(frame, "Disabled provider 09") {
-		t.Fatalf("last disabled provider is unreachable: %q", frame)
+	if frame := m.dialogView(80, m.height); !strings.Contains(frame, "› Disabled provider 09") {
+		t.Fatalf("last disabled provider is not highlighted: %q", frame)
 	}
 	m.update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if m.dialog == nil || m.searchPlugin != client.DefaultSearchPlugins {
-		t.Fatal("Enter while browsing applied an off-screen provider")
+		t.Fatal("Enter applied a disabled provider")
 	}
-	m.update(tea.KeyPressMsg{Code: tea.KeyUp})
-	if m.dialog.selected != 0 || m.dialog.scroll != 0 {
-		t.Fatalf("arrow movement did not return to the choices: row %d, scroll %d", m.dialog.selected, m.dialog.scroll)
+	m.update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if m.dialog.selected != 0 {
+		t.Fatalf("down did not wrap to the first row: row %d", m.dialog.selected)
 	}
 }
 

@@ -579,6 +579,14 @@ func (m *model) finishWork(done workDone) tea.Cmd {
 		if m.quitting {
 			return tea.Quit
 		}
+		if done.plugins != nil {
+			m.searchPlugins = client.NormalizeSearchPlugins(done.plugins)
+			m.searchPluginsAttempted = true
+			m.searchPluginsStale = false
+			m.searchPluginsError = ""
+			m.revalidateSavedSearchPlugin(false)
+			m.refreshSearchPluginPicker()
+		}
 		if done.err != nil {
 			if errors.Is(done.err, context.Canceled) {
 				if m.dialog != nil {
@@ -592,14 +600,11 @@ func (m *model) finishWork(done workDone) tea.Cmd {
 			m.setNotice(done.err.Error(), true)
 			return nil
 		}
-		if done.plugins != nil {
-			m.searchPlugins = client.NormalizeSearchPlugins(done.plugins)
-			m.searchPluginsAttempted = true
-			m.searchPluginsStale = false
-			m.searchPluginsError = ""
-			m.revalidateSavedSearchPlugin(false)
-		}
 		m.setNotice("Search plugins updated", false)
+		if m.dialog != nil && m.dialog.kind == dialogSearchPlugins {
+			m.dialog.status = ""
+			return nil
+		}
 		m.openSearchPluginManagement()
 		return nil
 	}

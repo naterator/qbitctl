@@ -4,6 +4,8 @@ package tui
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,8 +30,9 @@ func (s *cancelSearchPluginTestService) searchPluginAction(ctx context.Context, 
 
 type searchPluginManagementTestService struct {
 	service
-	plugins []searchPluginInfo
-	actions []string
+	plugins      []searchPluginInfo
+	actions      []string
+	ignoreToggle bool
 }
 
 func (s *searchPluginManagementTestService) searchPlugins(context.Context) ([]searchPluginInfo, error) {
@@ -38,6 +41,9 @@ func (s *searchPluginManagementTestService) searchPlugins(context.Context) ([]se
 
 func (s *searchPluginManagementTestService) searchPluginAction(_ context.Context, action, name string) error {
 	s.actions = append(s.actions, action+":"+name)
+	if s.ignoreToggle {
+		return nil
+	}
 	for i := range s.plugins {
 		if s.plugins[i].Name != name {
 			continue
@@ -53,6 +59,84 @@ func (s *searchPluginManagementTestService) searchPluginAction(_ context.Context
 		break
 	}
 	return nil
+}
+
+func TestSearchPluginPickerTogglesServerStateInPlace(t *testing.T) {
+	service := &searchPluginManagementTestService{
+		service: &recordingService{},
+		plugins: []searchPluginInfo{
+			{Name: "jackett", FullName: "Jackett"},
+			{Name: "prowlarr", FullName: "Prowlarr", Enabled: true},
+		},
+	}
+	m := newModel(t.Context(), service)
+	m.page = searchPage
+	m.savedSearchPlugin = "jackett"
+	m.replaceSearchResults([]client.SearchResult{{Name: "Ubuntu ISO"}})
+	runTUIWork(t, m, m.openSearchPluginPicker())
+	picker := m.dialog
+	space := tea.KeyPressMsg{Code: tea.KeySpace}
+	if cmd := m.update(space); cmd != nil {
+		t.Fatal("Space tried to toggle the Enabled search plugins group")
+	}
+	m.update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if cmd := m.update(space); cmd != nil {
+		t.Fatal("Space tried to toggle the All search plugins group")
+	}
+	m.update(tea.KeyPressMsg{Code: tea.KeyUp})
+	m.update(tea.KeyPressMsg{Code: tea.KeyUp})
+
+	for _, want := range []struct {
+		action   string
+		row      int
+		provider string
+		disabled bool
+	}{
+		{searchPluginActionEnable, 2, "jackett", false},
+		{searchPluginActionDisable, 3, client.DefaultSearchPlugins, true},
+	} {
+		cmd := m.update(space)
+		if cmd == nil {
+			t.Fatalf("Space did not start %s", want.action)
+		}
+		if second := m.update(space); second != nil {
+			t.Fatal("Space started a second toggle while one was pending")
+		}
+		runTUIWork(t, m, cmd)
+		if m.dialog != picker || picker.selected != want.row {
+			t.Fatalf("toggle did not retain the picker and highlighted plugin at row %d", want.row)
+		}
+		if item := picker.items[picker.selected]; item.action != "jackett" || item.disabled != want.disabled {
+			t.Fatalf("highlighted plugin after %s = %#v", want.action, item)
+		}
+		if m.searchPlugin != want.provider || m.savedSearchPlugin != "jackett" {
+			t.Fatalf("effective provider = %q, saved provider = %q", m.searchPlugin, m.savedSearchPlugin)
+		}
+	}
+	if want := []string{"enable:jackett", "disable:jackett"}; !slices.Equal(service.actions, want) {
+		t.Fatalf("plugin actions = %v, want %v", service.actions, want)
+	}
+	if len(m.results) != 1 || m.results[0].Name != "Ubuntu ISO" {
+		t.Fatalf("toggling changed search results: %+v", m.results)
+	}
+}
+
+func TestSearchPluginPickerReportsUnconfirmedToggle(t *testing.T) {
+	service := &searchPluginManagementTestService{
+		service:      &recordingService{},
+		plugins:      []searchPluginInfo{{Name: "jackett", FullName: "Jackett"}},
+		ignoreToggle: true,
+	}
+	m := newModel(t.Context(), service)
+	runTUIWork(t, m, m.openSearchPluginPicker())
+	m.update(tea.KeyPressMsg{Code: tea.KeyUp})
+	runTUIWork(t, m, m.update(tea.KeyPressMsg{Code: tea.KeySpace}))
+	if m.dialog == nil || !strings.Contains(m.dialog.status, "qBittorrent did not enable") {
+		t.Fatalf("unconfirmed toggle status = %#v", m.dialog)
+	}
+	if item := m.dialog.items[m.dialog.selected]; item.action != "jackett" || !item.disabled {
+		t.Fatalf("picker state after unconfirmed toggle = %#v", item)
+	}
 }
 
 func TestSearchPluginManagementRefreshesAndPreservesDisabledDefault(t *testing.T) {

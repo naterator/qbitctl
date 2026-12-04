@@ -75,10 +75,12 @@ refresh interval.
 On the Search tab, the query and current provider are just below the tabs.
 Press `p` (**Providers**) to choose **Enabled search plugins** (the default),
 **All search plugins**, or an individual enabled plugin. Disabled plugins appear
-grayed out at the bottom of the picker. The choice is saved in `config.json`
-and used for TUI and CLI searches. If a saved plugin is no longer available or
-enabled, qbitctl uses **Enabled search plugins**. Press `m` in the picker to
-manage the server's plugins. Press `/` to start a search.
+at the bottom of the picker. Highlight an installed plugin and press Space
+to toggle it on the server. Press Enter to choose an enabled provider. The
+choice is saved in `config.json` and used for TUI and CLI searches. If a saved
+plugin is no longer available or enabled, qbitctl uses **Enabled search
+plugins**. Press `m` in the picker to manage the server's plugins. Press `/` to
+start a search.
 
 ![qbitctl walkthrough showing Config, torrent details with Trackers, and the search provider picker](assets/demo.gif)
 

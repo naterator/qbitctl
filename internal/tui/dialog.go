@@ -212,7 +212,7 @@ func (d *dialog) stepSelection(delta int) {
 	if d == nil {
 		return
 	}
-	count := d.selectableCount()
+	count := len(d.items)
 	if count == 0 {
 		return
 	}
@@ -230,16 +230,7 @@ func (d *dialog) pageSelection(delta int) {
 	if d == nil {
 		return
 	}
-	d.selected = max(0, min(d.selected+delta*8, d.selectableCount()-1))
-}
-
-// Disabled providers are kept at the end of the picker for browsing.
-func (d *dialog) selectableCount() int {
-	count := len(d.items)
-	for count > 0 && d.items[count-1].disabled {
-		count--
-	}
-	return count
+	d.selected = max(0, min(d.selected+delta*8, len(d.items)-1))
 }
 
 func (d *dialog) listStart(visible int) int {
@@ -252,22 +243,6 @@ func (d *dialog) bodyHeight(height int) int {
 		visible = max(1, visible-1)
 	}
 	return visible
-}
-
-func (m *model) pageDialogItems(delta int) {
-	d := m.dialog
-	if d.kind == dialogSearchPlugins && (d.scroll > 0 || (delta > 0 && d.selected == d.selectableCount()-1)) {
-		visible := d.bodyHeight(m.heightForDialog())
-		// Page through a long disabled tail without moving the selection.
-		centered := min(max(0, d.selected-visible/2), max(0, len(d.items)-visible))
-		next := min(max(0, d.listStart(visible)+delta*max(1, visible-1)), max(0, len(d.items)-visible))
-		d.scroll = 0
-		if next > centered {
-			d.scroll = next
-		}
-		return
-	}
-	d.pageSelection(delta)
 }
 
 func (d *dialog) stepScroll(delta, visible, count int) {
@@ -609,7 +584,7 @@ func (m *model) refreshSearchPluginPicker() {
 	m.dialog.items = m.searchPluginPickerItems()
 	m.dialog.selected = 0
 	m.dialog.scroll = 0
-	for i, item := range m.dialog.items[:m.dialog.selectableCount()] {
+	for i, item := range m.dialog.items {
 		if item.action == selectedAction {
 			m.dialog.selected = i
 			break
@@ -1134,6 +1109,11 @@ func (m *model) updateDialog(msg tea.Msg) tea.Cmd {
 			return m.openSearchPluginManagement()
 		}
 		switch name {
+		case "space", " ":
+			if d.kind == dialogSearchPlugins {
+				return m.toggleSearchPluginFromPicker()
+			}
+			return nil
 		case "up", "ctrl+k", "k":
 			d.stepSelection(-1)
 			if d.kind == dialogTheme {
@@ -1147,13 +1127,13 @@ func (m *model) updateDialog(msg tea.Msg) tea.Cmd {
 			}
 			return nil
 		case "pgup", "ctrl+u":
-			m.pageDialogItems(-1)
+			d.pageSelection(-1)
 			if d.kind == dialogTheme {
 				m.previewThemeFromDialog()
 			}
 			return nil
 		case "pgdown", "ctrl+d":
-			m.pageDialogItems(1)
+			d.pageSelection(1)
 			if d.kind == dialogTheme {
 				m.previewThemeFromDialog()
 			}
@@ -1201,7 +1181,11 @@ func (m *model) updateDialog(msg tea.Msg) tea.Cmd {
 				return nil
 			}
 			if d.kind == dialogSearchPlugins {
-				if d.items[d.selected].disabled || d.selected < d.listStart(d.bodyHeight(m.heightForDialog())) {
+				if m.busy != "" && m.work == searchPluginManageWork {
+					return nil
+				}
+				if d.items[d.selected].disabled {
+					d.status = "Press Space to enable this plugin"
 					return nil
 				}
 				m.dialog = nil
@@ -1633,17 +1617,17 @@ func (m *model) dialogView(width, height int) string {
 		for i := start; i < min(len(d.items), start+visible); i++ {
 			item := d.items[i]
 			line := "  " + item.label
-			if i == d.selected && !item.disabled {
+			if i == d.selected {
 				line = "› " + item.label
 			}
 			if item.description != "" {
 				line += " · " + item.description
 			}
 			line = viewFit(line, innerWidth)
-			if item.disabled {
-				line = viewMutedStyle.Faint(true).Render(line)
-			} else if i == d.selected {
+			if i == d.selected {
 				line = viewSelectedSty.Width(innerWidth).Render(line)
+			} else if item.disabled {
+				line = viewMutedStyle.Faint(true).Render(line)
 			}
 			body = append(body, line)
 		}
@@ -1651,8 +1635,8 @@ func (m *model) dialogView(width, height int) string {
 		if d.kind == dialogTheme {
 			footer = viewKeys(innerWidth, "↑/↓", "preview", "enter", "save", "esc", "cancel")
 		}
-		if d.kind == dialogSearchPlugins && len(d.items) > visible {
-			footer = viewKeys(innerWidth, "↑/↓", "move", "pgup/pgdn", "browse", "enter", "select", "esc", "close")
+		if d.kind == dialogSearchPlugins {
+			footer = viewKeys(innerWidth, "↑/↓", "move", "space", "toggle", "enter", "select", "esc", "close")
 		}
 
 	case dialogDetails:

@@ -123,12 +123,12 @@ func (m *model) handleDialogMouseClick(x, y int) tea.Cmd {
 		headerRows = 3
 	}
 	bodyY := panel.top + headerRows
-	if y < bodyY {
+	visible := d.bodyHeight(m.heightForDialog())
+	if y < bodyY || y >= bodyY+visible {
 		return nil
 	}
-	visible := d.bodyHeight(m.heightForDialog())
 	index := d.listStart(visible) + y - bodyY
-	if index < 0 || index >= len(d.items) || d.items[index].disabled {
+	if index < 0 || index >= len(d.items) {
 		return nil
 	}
 	if d.selected == index && m.dialogMouseClickWithin(index) {

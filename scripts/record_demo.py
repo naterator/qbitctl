@@ -149,7 +149,7 @@ class Fixture(BaseHTTPRequestHandler):
         elif parsed.path == "/api/v2/torrents/trackers":
             self.reply(body=[{"url": "https://tracker.example/announce", "status": 2, "tier": 0}])
         elif parsed.path == "/api/v2/search/plugins":
-            self.reply(body=SEARCH_PLUGINS)
+            self.reply(body=self.fixture.search_plugins)
         elif parsed.path == "/api/v2/search/status":
             job_id = int(query["id"][0])
             status = "Running" if self.fixture.search_running else "Stopped"
@@ -181,7 +181,17 @@ class Fixture(BaseHTTPRequestHandler):
             return
         if not self.protected():
             return
-        if path == "/api/v2/search/start":
+        if path == "/api/v2/search/enablePlugin":
+            name = form["names"][0]
+            enabled = form["enable"][0] == "true"
+            for plugin in self.fixture.search_plugins:
+                if plugin["name"] == name:
+                    plugin["enabled"] = enabled
+                    self.fixture.plugin_toggles.append((name, enabled))
+                    self.reply(204)
+                    return
+            self.reply(404)
+        elif path == "/api/v2/search/start":
             job_id = len(self.fixture.search_jobs) + 1
             self.fixture.search_jobs[job_id] = (form["pattern"][0], form["plugins"][0])
             self.reply(body={"id": job_id})
@@ -207,9 +217,9 @@ class Fixture(BaseHTTPRequestHandler):
     def search_results(self, job_id):
         pattern, selector = self.fixture.search_jobs.get(job_id, ("", "enabled"))
         if selector == "enabled":
-            selected = {p["name"] for p in SEARCH_PLUGINS if p["enabled"]}
+            selected = {p["name"] for p in self.fixture.search_plugins if p["enabled"]}
         elif selector == "all":
-            selected = {p["name"] for p in SEARCH_PLUGINS}
+            selected = {p["name"] for p in self.fixture.search_plugins}
         else:
             selected = set(selector.split("|"))
         return [
@@ -438,6 +448,8 @@ def main():
         }],
     }
     fixture.search_jobs = {}
+    fixture.search_plugins = [plugin.copy() for plugin in SEARCH_PLUGINS]
+    fixture.plugin_toggles = []
     fixture.search_running = False
     fixture.deleted_jobs = []
     fixture.deleted_torrents = []
@@ -569,7 +581,14 @@ def main():
             picker_start = len(recording.output)
             recording.key(b"p", "Choose search provider")
             recording.wait("Community Archive", picker_start)
+            recording.hold(0.8)
+            # Wrap to the disabled plugin and toggle it on the fixture server.
+            recording.key(b"\x1b[A", "› Community Archive")
+            recording.key(b" ", "communityarchive · enabled")
             recording.hold(1.3)
+            recording.key(b" ", "communityarchive · disabled")
+            recording.hold(0.8)
+            recording.key(b"down")
             recording.key(b"down")
             recording.key(b"down")
             recording.key(b"enter", "Provider: Distro Archive")
@@ -609,10 +628,12 @@ def main():
                 or fixture.logouts != 1
                 or fixture.deleted_jobs != [1, 2]
                 or fixture.downloads != [expected_download]
+                or fixture.plugin_toggles != [("communityarchive", True), ("communityarchive", False)]
             ):
                 raise RuntimeError(
                     f"fixture mismatch: searches={fixture.search_jobs}, logout={fixture.logouts}, "
-                    f"deleted={fixture.deleted_jobs}, downloads={fixture.downloads}"
+                    f"deleted={fixture.deleted_jobs}, downloads={fixture.downloads}, "
+                    f"plugin toggles={fixture.plugin_toggles}"
                 )
             recording.save(output)
             print(f"Recorded {recording.events[-1][0]:.1f}s to {output}", flush=True)

@@ -5,6 +5,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -180,6 +181,19 @@ func (m *model) submitSearchPluginAction() tea.Cmd {
 	return m.startSearchPluginAction(action, m.dialog.pluginName)
 }
 
+func (m *model) toggleSearchPluginFromPicker() tea.Cmd {
+	item := m.dialog.items[m.dialog.selected]
+	switch item.action {
+	case defaultSearchPluginSelection, "all":
+		return nil
+	}
+	action := searchPluginActionDisable
+	if item.disabled {
+		action = searchPluginActionEnable
+	}
+	return m.startSearchPluginAction(action, item.action)
+}
+
 func (m *model) startSearchPluginAction(action, value string) tea.Cmd {
 	if m.busy != "" {
 		if m.dialog != nil {
@@ -211,6 +225,14 @@ func (m *model) startSearchPluginAction(action, value string) tea.Cmd {
 			return workDone{pluginAction: action, pluginActionName: value, err: err}
 		}
 		plugins, err := service.searchPlugins(ctx)
+		if err == nil && (action == searchPluginActionEnable || action == searchPluginActionDisable) {
+			enabled := action == searchPluginActionEnable
+			if !slices.ContainsFunc(plugins, func(plugin searchPluginInfo) bool {
+				return plugin.Name == value && plugin.Enabled == enabled
+			}) {
+				err = fmt.Errorf("qBittorrent did not %s search plugin %q", action, value)
+			}
+		}
 		return workDone{pluginAction: action, pluginActionName: value, plugins: plugins, err: err}
 	})
 }

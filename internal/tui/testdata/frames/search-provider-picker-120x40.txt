@@ -21,7 +21,7 @@
                         Prowlarr · prowlarr · enabled
                         Jackett · jackett · disabled
 
-                      ↑/↓ move   enter select   esc close
+                      ↑/↓ move   space toggle   enter select   esc close
 
                                                                                │
                                                                                │

@@ -274,7 +274,7 @@ downloads, check the assets and their `.sha256` files. [GitHub releases](https:/
 
 ## Build from source
 
-Use Go 1.27.4 or later.
+Use Go 1.27.5 or later.
 
 ```bash
 go build -o qbitctl ./cmd/qbitctl

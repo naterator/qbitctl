@@ -106,9 +106,10 @@ jobs:
           - name: Linux ARM64
             runner: ubuntu-26.04-arm
             kind: unix
-          - name: macOS ARM64
-            runner: macos-26
-            kind: unix
+          # Temporarily omit macos-26 due to GitHub-hosted macOS arm64 runner capacity timeouts; re-enable once capacity stabilizes.
+          # - name: macOS ARM64
+          #   runner: macos-26
+          #   kind: unix
           - name: Windows x86-64
             runner: windows-2025
             kind: windows

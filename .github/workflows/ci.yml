@@ -30,7 +30,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-26, windows-2025]
+        # Temporarily omit macos-26 due to GitHub-hosted macOS arm64 runner capacity timeouts; re-enable once capacity stabilizes.
+        # os: [ubuntu-26.04, macos-26, windows-2025]
+        os: [ubuntu-26.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:

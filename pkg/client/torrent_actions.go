@@ -23,9 +23,29 @@ import (
 const (
 	maxTorrentRequestSize int64 = 64 << 20
 	maxTorrentFileSize          = maxTorrentRequestSize - (1 << 20)
+
+	// DefaultSearchMetadataTimeout is the default wait for qBittorrent to
+	// fetch metadata for a cached plugin search result before submission.
+	DefaultSearchMetadataTimeout = 60 * time.Second
+	// MinSearchMetadataTimeout and MaxSearchMetadataTimeout bound an explicit
+	// metadata wait. The default remains 60 seconds when no value is set.
+	MinSearchMetadataTimeout = time.Second
+	MaxSearchMetadataTimeout = 10 * time.Minute
+
+	searchMetadataPollInterval = 250 * time.Millisecond
 )
 
 var errTorrentFileTooLarge = errors.New("torrent file exceeds the 63 MiB upload limit")
+
+// ValidateSearchMetadataTimeout validates an explicit metadata wait duration.
+// Zero is only valid inside AddTorrentOptions where it selects the default;
+// callers parsing an explicit CLI flag must reject zero here.
+func ValidateSearchMetadataTimeout(timeout time.Duration) error {
+	if timeout < MinSearchMetadataTimeout || timeout > MaxSearchMetadataTimeout {
+		return fmt.Errorf("metadata timeout must be between %s and %s", MinSearchMetadataTimeout, MaxSearchMetadataTimeout)
+	}
+	return nil
+}
 
 // AddTorrentOptions controls the settings qBittorrent applies while adding a
 // torrent. Empty strings, nil limits, and false Set flags use qBittorrent's
@@ -50,6 +70,13 @@ type AddTorrentOptions struct {
 	SkipChecking    bool
 	SkipCheckingSet bool
 	StopCondition   string
+
+	// MetadataTimeout bounds how long a cached plugin search result waits for
+	// qBittorrent to fetch metadata before submission on qBittorrent 5.2+.
+	// Zero uses DefaultSearchMetadataTimeout. AddSearchResultWithOptions
+	// validates it and ignores it when the cached target or server version
+	// skips the metadata wait. Direct file, magnet, and URL adds reject it.
+	MetadataTimeout time.Duration
 
 	SequentialDownload        bool
 	SequentialDownloadSet     bool
@@ -130,6 +157,9 @@ func (a *App) AddTorrentWithOptions(source string, options AddTorrentOptions) er
 	if err != nil {
 		return codedErrf(ExitBadArgs, "Invalid add option: %v", err)
 	}
+	if normalized.MetadataTimeout != 0 {
+		return codedErrf(ExitBadArgs, "Metadata timeout is only valid when adding a cached search result")
+	}
 	if err := a.validateAddTorrentOptions(normalized); err != nil {
 		return err
 	}
@@ -147,7 +177,8 @@ func (a *App) AddSearchResult(id int64) error {
 // AddSearchResultWithOptions submits a cached search result to qBittorrent,
 // applying the same add-time options as a direct torrent add. qBittorrent
 // versions before 5.2 only expose the legacy search download endpoint, which
-// cannot accept those options.
+// cannot accept those options. A MetadataTimeout is validated, then ignored
+// when the cached target or server version skips the plugin metadata wait.
 func (a *App) AddSearchResultWithOptions(id int64, options AddTorrentOptions) error {
 	target, err := a.cachedSearchResult(id)
 	if err != nil {
@@ -158,6 +189,9 @@ func (a *App) AddSearchResultWithOptions(id int64, options AddTorrentOptions) er
 		return codedErrf(ExitBadArgs, "Invalid add option: %v", err)
 	}
 	if target.Plugin == "" || !(strings.HasPrefix(target.URL, "http:") || strings.HasPrefix(target.URL, "https:")) {
+		// Cached magnets and non-plugin URLs skip the plugin metadata wait.
+		// Keep the validated timeout out of the add request.
+		normalized.MetadataTimeout = 0
 		if err := a.validateAddTorrentOptions(normalized); err != nil {
 			return err
 		}
@@ -180,11 +214,19 @@ func (a *App) AddSearchResultWithOptions(id int64, options AddTorrentOptions) er
 	if compareDottedVersion(version, "5.2.0") >= 0 {
 		// The newer Web UI cancels its pending plugin download when the
 		// session logs out. Fetch metadata first so add completes in-session.
-		if err := a.waitForSearchMetadata(target, version); err != nil {
+		metadataTimeout := DefaultSearchMetadataTimeout
+		if normalized.MetadataTimeout != 0 {
+			metadataTimeout = normalized.MetadataTimeout
+		}
+		if err := a.waitForSearchMetadata(target, version, metadataTimeout); err != nil {
 			return codedErrWrapf(ExitActionFail, err, "Failed to fetch metadata for search result %d: %v", id, err)
 		}
 		return a.addTorrentURLForVersion(target.URL, normalized, target.Plugin, version)
 	}
+	// The legacy endpoint on qBittorrent before 5.2 has no plugin metadata
+	// wait, so ignore a validated timeout while preserving the rejection of
+	// other add options on that endpoint.
+	normalized.MetadataTimeout = 0
 	if normalized.hasOverrides() {
 		return codedErrf(ExitActionFail, "search-result add options require qBittorrent 5.2.0 or newer")
 	}
@@ -198,10 +240,46 @@ func (a *App) AddSearchResultWithOptions(id int64, options AddTorrentOptions) er
 	return nil
 }
 
-func (a *App) waitForSearchMetadata(target cachedSearchTarget, version string) error {
-	ctx, cancel := context.WithTimeout(a.context(), 60*time.Second)
+type searchMetadataError struct {
+	phase   string
+	outcome string
+	elapsed time.Duration
+	timeout time.Duration
+	polls   int
+	status  int
+	detail  string
+	cause   error
+}
+
+// Error returns only fixed diagnostic fields safe for logs and CLI errors. It
+// deliberately omits the search result URL, plugin name, and server response
+// bodies so credentials or indexer query parameters cannot leak.
+func (e *searchMetadataError) Error() string {
+	parts := []string{
+		"phase=" + e.phase,
+		"outcome=" + e.outcome,
+		"elapsed=" + e.elapsed.Round(time.Millisecond).String(),
+		"timeout=" + e.timeout.Round(time.Millisecond).String(),
+		fmt.Sprintf("polls=%d", e.polls),
+	}
+	if e.status != 0 {
+		parts = append(parts, fmt.Sprintf("status=%d", e.status))
+	}
+	diagnostic := "(" + strings.Join(parts, " ") + ")"
+	if e.detail == "" {
+		return diagnostic
+	}
+	return e.detail + " " + diagnostic
+}
+
+func (e *searchMetadataError) Unwrap() error { return e.cause }
+
+func (a *App) waitForSearchMetadata(target cachedSearchTarget, version string, timeout time.Duration) error {
+	parent := a.context()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	poll := time.NewTicker(250 * time.Millisecond)
+	poll := time.NewTicker(searchMetadataPollInterval)
 	defer poll.Stop()
 	source := target.URL
 	if compareDottedVersion(version, "5.3.1") < 0 {
@@ -209,10 +287,58 @@ func (a *App) waitForSearchMetadata(target cachedSearchTarget, version string) e
 		source = strings.ReplaceAll(url.QueryEscape(source), "+", "%20")
 	}
 	params := url.Values{"source": {source}, "downloader": {target.Plugin}}
+	polls := 0
+	record := func(outcome string, status int, detail string, cause error) error {
+		return &searchMetadataError{
+			phase:   "metadata",
+			outcome: outcome,
+			elapsed: time.Since(start),
+			timeout: timeout,
+			polls:   polls,
+			status:  status,
+			detail:  detail,
+			cause:   cause,
+		}
+	}
+	failure := func(err error, status int) error {
+		if parentErr := parent.Err(); parentErr != nil {
+			if errors.Is(parentErr, context.DeadlineExceeded) {
+				return record("parent_timeout", status, "context deadline exceeded", parentErr)
+			}
+			return record("canceled", status, "context canceled", parentErr)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				return record("timeout", status, "context deadline exceeded", ctxErr)
+			}
+			return record("canceled", status, "context canceled", ctxErr)
+		}
+		if errors.Is(err, context.Canceled) {
+			return record("canceled", status, "context canceled", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			// The metadata wait is still active, so an inner request deadline
+			// (the configured --http-timeout) ended this attempt.
+			return record("http_timeout", status, "context deadline exceeded", err)
+		}
+		var httpErr *HTTPError
+		if errors.As(err, &httpErr) {
+			httpStatus := httpErr.StatusCode
+			if httpStatus == 0 {
+				httpStatus = status
+			}
+			return record("http_error", httpStatus, fmt.Sprintf("http error: %d", httpStatus), err)
+		}
+		return record("request_failed", status, "metadata request failed", err)
+	}
 	for {
+		if parent.Err() != nil || ctx.Err() != nil {
+			return failure(nil, 0)
+		}
+		polls++
 		_, status, err := a.client.requestWithStatusContext(ctx, http.MethodPost, "/api/v2/torrents/fetchMetadata", params)
 		if err != nil {
-			return err
+			return failure(err, status)
 		}
 		switch status {
 		case http.StatusOK:
@@ -220,11 +346,11 @@ func (a *App) waitForSearchMetadata(target cachedSearchTarget, version string) e
 		case http.StatusAccepted:
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
 			case <-poll.C:
 			}
 		default:
-			return fmt.Errorf("unexpected metadata HTTP status %d", status)
+			statusErr := fmt.Errorf("unexpected metadata HTTP status %d", status)
+			return record("unexpected_status", status, statusErr.Error(), statusErr)
 		}
 	}
 }

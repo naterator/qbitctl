@@ -75,6 +75,11 @@ func NormalizeAddTorrentOptions(options AddTorrentOptions) (AddTorrentOptions, e
 	options.SavePath = strings.TrimSpace(options.SavePath)
 	options.Tags = strings.TrimSpace(options.Tags)
 	options.DownloadPath = strings.TrimSpace(options.DownloadPath)
+	if options.MetadataTimeout != 0 {
+		if err := ValidateSearchMetadataTimeout(options.MetadataTimeout); err != nil {
+			return AddTorrentOptions{}, err
+		}
+	}
 
 	var err error
 	if options.ContentLayout, err = normalizeContentLayout(options.ContentLayout); err != nil {

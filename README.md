@@ -174,6 +174,23 @@ content layout, a separate download path, stop conditions, piece priorities,
 and share limits. These overrides require qBittorrent 5.2 or later for
 plugin-downloaded search results.
 
+On qBittorrent 5.2 or later, `add --search-id` waits for the search plugin to
+provide metadata before submitting a cached plugin result with an HTTP or
+HTTPS URL. Use `--metadata-timeout` with `--search-id` to change that wait,
+for example `qbitctl add --search-id 123456789012 --metadata-timeout 120s`.
+The default is 60 seconds and the accepted range is 1 second to 10 minutes.
+The flag requires `--search-id` and is rejected for ordinary file, magnet, and
+URL adds without `--search-id`. Cached magnets, cached non-plugin URLs, and
+qBittorrent 5.1 or earlier skip the plugin metadata wait, so a valid
+`--metadata-timeout` is ignored for them. The client's per-request
+`--http-timeout` still applies to each metadata poll, so a shorter HTTP
+timeout can end an attempt before the metadata wait expires.
+Metadata failures report a safe diagnostic with `phase=metadata`, an outcome
+such as `timeout`, `http_timeout`, `parent_timeout`, `canceled`, `http_error`,
+`unexpected_status`, or `request_failed`, elapsed time, the configured metadata
+timeout, poll count, and HTTP status when relevant. Diagnostics omit result
+URLs, plugin names, and response bodies.
+
 Use `--json` for structured output or `--server-json` for the raw API response
 where offered. `list` and `show` also support `--fields` and `--template`.
 Use one output format at a time.

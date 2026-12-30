@@ -98,6 +98,7 @@ func newInfoCmd(opts *CLIOptions) *cobra.Command {
 
 func newAddCmd(opts *CLIOptions) *cobra.Command {
 	var searchID int64
+	metadataTimeout := qbt.DefaultSearchMetadataTimeout
 	var addOptions qbt.AddTorrentOptions
 	var (
 		contentLayout, downloadPath, stopCondition             string
@@ -117,6 +118,13 @@ func newAddCmd(opts *CLIOptions) *cobra.Command {
 		addOptions.SkipCheckingSet = cmd.Flags().Changed("skip-checking")
 		addOptions.ShareLimitsMode = shareLimitsMode
 		addOptions.ShareLimitAction = shareLimitAction
+		addOptions.MetadataTimeout = 0
+		if cmd.Flags().Changed("metadata-timeout") {
+			if err := qbt.ValidateSearchMetadataTimeout(metadataTimeout); err != nil {
+				return fmt.Errorf("--metadata-timeout: %v", err)
+			}
+			addOptions.MetadataTimeout = metadataTimeout
+		}
 
 		if cmd.Flags().Changed("ratio-limit") {
 			ratio, err := qbt.ParseAddRatioLimit(ratioLimit)
@@ -160,6 +168,9 @@ func newAddCmd(opts *CLIOptions) *cobra.Command {
 		Short:   "Add a torrent file, magnet link, URL, or cached search result",
 		GroupID: "change",
 		Args: authenticatedArgs(opts, func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("metadata-timeout") && !cmd.Flags().Changed("search-id") {
+				return codedErr(exitBadArgs, "--metadata-timeout requires --search-id")
+			}
 			if err := prepareAddOptions(cmd); err != nil {
 				return codedErr(exitBadArgs, err.Error())
 			}
@@ -180,6 +191,7 @@ func newAddCmd(opts *CLIOptions) *cobra.Command {
 		ValidArgsFunction: completeAddArgs,
 	}
 	cmd.Flags().Int64Var(&searchID, "search-id", 0, "Add this ID from the local search history")
+	cmd.Flags().DurationVar(&metadataTimeout, "metadata-timeout", metadataTimeout, "Maximum wait for plugin metadata before adding a search result; 1s to 10m")
 	cmd.Flags().StringVar(&addOptions.Category, "category", "", "Assign the torrent to this category")
 	cmd.Flags().StringVar(&addOptions.SavePath, "save-path", "", "Destination directory on the qBittorrent host")
 	cmd.Flags().StringVar(&addOptions.Tags, "tags", "", "Assign comma-separated tags to the torrent")

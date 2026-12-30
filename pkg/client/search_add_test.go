@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -10,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/naterator/qbitctl/internal/qbtest"
 )
@@ -19,18 +22,26 @@ import (
 // including login and app-version requests, so the test exercises one client
 // session from authentication through add.
 type searchAddTransport struct {
-	metadataStatuses []int
-	addStatus        int
-	addBody          string
-	onMetadata       func()
+	metadataStatuses   []int
+	metadataBody       string
+	metadataErr        error
+	metadataHang       bool
+	metadataReadyAfter time.Duration
+	metadataStarted    time.Time
+	addStatus          int
+	addBody            string
+	onMetadata         func()
 
-	paths         []string
-	cookieHeaders map[string][]string
-	metadataRaw   []string
-	metadataForms []url.Values
-	addForms      []url.Values
-	legacyForms   []url.Values
-	err           error
+	paths           []string
+	cookieHeaders   map[string][]string
+	metadataRaw     []string
+	metadataForms   []url.Values
+	metadataTimes   []time.Time
+	metadataReplies []int
+	addForms        []url.Values
+	addTimes        []time.Time
+	legacyForms     []url.Values
+	err             error
 }
 
 func (s *searchAddTransport) roundTrip(delegate http.RoundTripper, req *http.Request) (*http.Response, error) {
@@ -60,17 +71,31 @@ func (s *searchAddTransport) roundTrip(delegate http.RoundTripper, req *http.Req
 		}
 		s.metadataRaw = append(s.metadataRaw, string(body))
 		s.metadataForms = append(s.metadataForms, form)
+		s.metadataTimes = append(s.metadataTimes, time.Now())
+		if s.metadataHang {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		if s.metadataErr != nil {
+			return nil, s.metadataErr
+		}
 		if s.onMetadata != nil {
 			onMetadata := s.onMetadata
 			s.onMetadata = nil
 			onMetadata()
 		}
 		status := http.StatusOK
-		if len(s.metadataStatuses) > 0 {
+		switch {
+		case len(s.metadataStatuses) > 0:
 			status = s.metadataStatuses[0]
 			s.metadataStatuses = s.metadataStatuses[1:]
+		case s.metadataReadyAfter > 0:
+			if time.Since(s.metadataStarted) < s.metadataReadyAfter {
+				status = http.StatusAccepted
+			}
 		}
-		return searchAddResponse(req, status, ""), nil
+		s.metadataReplies = append(s.metadataReplies, status)
+		return searchAddResponse(req, status, s.metadataBody), nil
 
 	case "/api/v2/torrents/add":
 		form, err := parseSearchAddMultipart(req)
@@ -79,6 +104,7 @@ func (s *searchAddTransport) roundTrip(delegate http.RoundTripper, req *http.Req
 			return searchAddResponse(req, http.StatusInternalServerError, ""), nil
 		}
 		s.addForms = append(s.addForms, form)
+		s.addTimes = append(s.addTimes, time.Now())
 		status := s.addStatus
 		if status == 0 {
 			status = http.StatusOK
@@ -152,14 +178,14 @@ func parseSearchAddMultipart(req *http.Request) (url.Values, error) {
 	}
 }
 
-func setupSearchAddTest(t *testing.T, appVersion string, metadataStatuses []int) (*App, *qbTestServer, *searchAddTransport, int64, string, string) {
+func setupSearchAddResults(t *testing.T, appVersion string, results []SearchResult) (*App, *qbTestServer, *searchAddTransport) {
 	t.Helper()
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 
 	server := newQBTestServer(t)
 	server.AppVersion = appVersion
 	app := server.newApp()
-	transport := &searchAddTransport{metadataStatuses: append([]int(nil), metadataStatuses...)}
+	transport := &searchAddTransport{}
 	delegate := app.client.httpClient.Transport
 	app.client.httpClient.Transport = qbtest.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return transport.roundTrip(delegate, req)
@@ -170,14 +196,21 @@ func setupSearchAddTest(t *testing.T, appVersion string, metadataStatuses []int)
 	}
 	t.Cleanup(app.Logout)
 
+	if err := app.CacheSearchResults(results); err != nil {
+		t.Fatalf("cache search result: %v", err)
+	}
+	return app, server, transport
+}
+
+func setupSearchAddTest(t *testing.T, appVersion string, metadataStatuses []int) (*App, *qbTestServer, *searchAddTransport, int64, string, string) {
+	t.Helper()
 	const (
 		source = "https://search.example/plugin?title=literal+plus&encoded=%2B&raw=%25"
 		plugin = "jackett"
 	)
 	results := []SearchResult{{downloadURL: source, pluginName: plugin}}
-	if err := app.CacheSearchResults(results); err != nil {
-		t.Fatalf("cache search result: %v", err)
-	}
+	app, server, transport := setupSearchAddResults(t, appVersion, results)
+	transport.metadataStatuses = append([]int(nil), metadataStatuses...)
 	if results[0].ID == 0 {
 		t.Fatal("cached search result did not receive an ID")
 	}
@@ -427,8 +460,16 @@ func TestAddSearchResultCancellationDoesNotAdd(t *testing.T) {
 	if err == nil {
 		t.Fatal("AddSearchResult unexpectedly succeeded after metadata cancellation")
 	}
-	if !strings.Contains(err.Error(), "context canceled") {
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "context canceled") {
 		t.Fatalf("AddSearchResult cancellation error = %v", err)
+	}
+	for _, want := range []string{"phase=metadata", "outcome=canceled", "timeout=1m0s"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("cancellation diagnostic %q missing %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "search.example") {
+		t.Errorf("cancellation diagnostic leaked source URL: %v", err)
 	}
 	if len(transport.addForms) != 0 {
 		t.Fatalf("add requests = %d, want zero after cancellation", len(transport.addForms))
@@ -436,4 +477,367 @@ func TestAddSearchResultCancellationDoesNotAdd(t *testing.T) {
 	if len(transport.legacyForms) != 0 {
 		t.Fatalf("legacy requests = %d, want zero after cancellation", len(transport.legacyForms))
 	}
+}
+
+func TestValidateSearchMetadataTimeoutBounds(t *testing.T) {
+	for _, valid := range []time.Duration{time.Second, 60 * time.Second, 120 * time.Second, 10 * time.Minute} {
+		if err := ValidateSearchMetadataTimeout(valid); err != nil {
+			t.Errorf("ValidateSearchMetadataTimeout(%s) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []time.Duration{-time.Second, 0, 999 * time.Millisecond, 10*time.Minute + time.Nanosecond} {
+		if err := ValidateSearchMetadataTimeout(invalid); err == nil {
+			t.Errorf("ValidateSearchMetadataTimeout(%s) unexpectedly succeeded", invalid)
+		}
+	}
+	options, err := NormalizeAddTorrentOptions(AddTorrentOptions{})
+	if err != nil || options.MetadataTimeout != 0 {
+		t.Fatalf("zero metadata timeout = %s, %v; want default sentinel", options.MetadataTimeout, err)
+	}
+	if _, err := NormalizeAddTorrentOptions(AddTorrentOptions{MetadataTimeout: 500 * time.Millisecond}); err == nil {
+		t.Fatal("NormalizeAddTorrentOptions accepted a metadata timeout below 1s")
+	}
+	options, err = NormalizeAddTorrentOptions(AddTorrentOptions{MetadataTimeout: 2 * time.Minute})
+	if err != nil || options.MetadataTimeout != 2*time.Minute {
+		t.Fatalf("normalized metadata timeout = %s, %v; want 2m", options.MetadataTimeout, err)
+	}
+}
+
+func TestAddTorrentWithOptionsRejectsMetadataTimeout(t *testing.T) {
+	server := newQBTestServer(t)
+	app := server.newApp()
+	err := app.AddTorrentWithOptions(
+		"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+		AddTorrentOptions{MetadataTimeout: time.Minute},
+	)
+	var coded *CodedError
+	if !errors.As(err, &coded) || coded.Code != ExitBadArgs ||
+		!strings.Contains(err.Error(), "only valid when adding a cached search result") {
+		t.Fatalf("AddTorrentWithOptions error = %v, want ExitBadArgs metadata-timeout rejection", err)
+	}
+	if server.LoginCalls != 0 || len(server.Forms["/api/v2/torrents/add"]) != 0 {
+		t.Fatalf("invalid direct add authenticated or submitted: logins=%d forms=%d",
+			server.LoginCalls, len(server.Forms["/api/v2/torrents/add"]))
+	}
+}
+
+func assertAddFormHasNoMetadataTimeout(t *testing.T, form url.Values) {
+	t.Helper()
+	for key := range form {
+		if strings.Contains(strings.ToLower(key), "timeout") {
+			t.Errorf("add form unexpectedly includes timeout field %q", key)
+		}
+	}
+}
+
+func TestAddSearchResultMetadataTimeoutIgnoredWhenMetadataWaitSkipped(t *testing.T) {
+	t.Run("non-plugin cached URL", func(t *testing.T) {
+		const source = "https://download.example/plain.torrent"
+		results := []SearchResult{{downloadURL: source}}
+		app, _, transport := setupSearchAddResults(t, "5.3.0", results)
+
+		if err := app.AddSearchResultWithOptions(results[0].ID, AddTorrentOptions{MetadataTimeout: time.Minute}); err != nil {
+			t.Fatalf("AddSearchResultWithOptions: %v", err)
+		}
+		if len(transport.metadataForms) != 0 || len(transport.legacyForms) != 0 {
+			t.Fatalf("metadata requests = %d, legacy requests = %d, want zero",
+				len(transport.metadataForms), len(transport.legacyForms))
+		}
+		if len(transport.addForms) != 1 {
+			t.Fatalf("add requests = %d, want one", len(transport.addForms))
+		}
+		form := transport.addForms[0]
+		if got := form.Get("urls"); got != source {
+			t.Errorf("add urls = %q, want %q", got, source)
+		}
+		assertAddFormHasNoMetadataTimeout(t, form)
+	})
+
+	t.Run("cached plugin magnet", func(t *testing.T) {
+		const magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu"
+		results := []SearchResult{{downloadURL: magnet, pluginName: "jackett"}}
+		app, _, transport := setupSearchAddResults(t, "5.3.0", results)
+
+		if err := app.AddSearchResultWithOptions(results[0].ID, AddTorrentOptions{MetadataTimeout: time.Minute}); err != nil {
+			t.Fatalf("AddSearchResultWithOptions: %v", err)
+		}
+		if len(transport.metadataForms) != 0 || len(transport.legacyForms) != 0 {
+			t.Fatalf("metadata requests = %d, legacy requests = %d, want zero",
+				len(transport.metadataForms), len(transport.legacyForms))
+		}
+		if len(transport.addForms) != 1 {
+			t.Fatalf("add requests = %d, want one", len(transport.addForms))
+		}
+		form := transport.addForms[0]
+		if got := form.Get("urls"); got != magnet {
+			t.Errorf("add urls = %q, want %q", got, magnet)
+		}
+		if got := form.Get("downloader"); got != "" {
+			t.Errorf("add downloader = %q, want empty for magnet", got)
+		}
+		assertAddFormHasNoMetadataTimeout(t, form)
+	})
+
+	t.Run("legacy qBittorrent", func(t *testing.T) {
+		app, _, transport, id, source, plugin := setupSearchAddTest(t, "5.1.9", nil)
+
+		if err := app.AddSearchResultWithOptions(id, AddTorrentOptions{MetadataTimeout: time.Minute}); err != nil {
+			t.Fatalf("AddSearchResultWithOptions: %v", err)
+		}
+		if len(transport.metadataForms) != 0 || len(transport.addForms) != 0 {
+			t.Fatalf("modern requests: metadata=%d add=%d, want zero",
+				len(transport.metadataForms), len(transport.addForms))
+		}
+		if len(transport.legacyForms) != 1 {
+			t.Fatalf("legacy requests = %d, want one", len(transport.legacyForms))
+		}
+		form := transport.legacyForms[0]
+		if got := form.Get("torrentUrl"); got != source {
+			t.Errorf("legacy torrentUrl = %q, want %q", got, source)
+		}
+		if got := form.Get("pluginName"); got != plugin {
+			t.Errorf("legacy pluginName = %q, want %q", got, plugin)
+		}
+		assertAddFormHasNoMetadataTimeout(t, form)
+	})
+
+	t.Run("legacy options still rejected with timeout", func(t *testing.T) {
+		app, _, transport, id, _, _ := setupSearchAddTest(t, "5.1.9", nil)
+
+		err := app.AddSearchResultWithOptions(id, AddTorrentOptions{MetadataTimeout: time.Minute, Category: "linux"})
+		if err == nil || !strings.Contains(err.Error(), "search-result add options require qBittorrent 5.2.0") {
+			t.Fatalf("legacy options error = %v, want options version rejection", err)
+		}
+		if len(transport.metadataForms) != 0 || len(transport.addForms) != 0 || len(transport.legacyForms) != 0 {
+			t.Fatalf("legacy options requests: metadata=%d add=%d legacy=%d, want zero",
+				len(transport.metadataForms), len(transport.addForms), len(transport.legacyForms))
+		}
+	})
+
+	t.Run("invalid timeout still rejected for non-plugin target", func(t *testing.T) {
+		results := []SearchResult{{downloadURL: "https://download.example/plain.torrent"}}
+		app, _, transport := setupSearchAddResults(t, "5.3.0", results)
+		before := len(transport.paths)
+
+		err := app.AddSearchResultWithOptions(results[0].ID, AddTorrentOptions{MetadataTimeout: 500 * time.Millisecond})
+		var coded *CodedError
+		if !errors.As(err, &coded) || coded.Code != ExitBadArgs ||
+			!strings.Contains(err.Error(), "metadata timeout must be between 1s and 10m0s") {
+			t.Fatalf("non-plugin metadata timeout error = %v, want ExitBadArgs bounds rejection", err)
+		}
+		if len(transport.paths) != before {
+			t.Fatalf("invalid timeout made requests: %v", transport.paths[before:])
+		}
+	})
+}
+
+func TestAddSearchResultMetadataWaitDefaultExpiresAt60Seconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		app, _, transport, id, _, _ := setupSearchAddTest(t, "5.3.0", nil)
+		transport.metadataStarted = time.Now()
+		transport.metadataReadyAfter = 90 * time.Second
+		started := time.Now()
+
+		err := app.AddSearchResult(id)
+		if err == nil {
+			t.Fatal("AddSearchResult unexpectedly succeeded after the default metadata timeout")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("AddSearchResult error = %v, want context deadline", err)
+		}
+		text := err.Error()
+		for _, want := range []string{
+			"phase=metadata", "outcome=timeout", "elapsed=1m0s", "timeout=1m0s", "polls=",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("timeout diagnostic %q missing %q", text, want)
+			}
+		}
+		for _, secret := range []string{"search.example", "literal+plus", "jackett"} {
+			if strings.Contains(text, secret) {
+				t.Errorf("timeout diagnostic %q leaked %q", text, secret)
+			}
+		}
+		if len(transport.addForms) != 0 {
+			t.Fatalf("add requests = %d, want zero after metadata timeout", len(transport.addForms))
+		}
+		if elapsed := time.Since(started); elapsed != 60*time.Second {
+			t.Fatalf("controlled elapsed time = %s, want 60s", elapsed)
+		}
+		if elapsed := time.Since(transport.metadataStarted); elapsed != 60*time.Second {
+			t.Fatalf("fake server time = %s, want 60s", elapsed)
+		}
+	})
+}
+
+func TestAddSearchResultMetadataWaitLongerTimeoutSucceedsAt90Seconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		app, _, transport, id, _, _ := setupSearchAddTest(t, "5.3.0", nil)
+		transport.metadataStarted = time.Now()
+		transport.metadataReadyAfter = 90 * time.Second
+
+		if err := app.AddSearchResultWithOptions(id, AddTorrentOptions{MetadataTimeout: 120 * time.Second}); err != nil {
+			t.Fatalf("AddSearchResultWithOptions(2m): %v", err)
+		}
+		if elapsed := time.Since(transport.metadataStarted); elapsed != 90*time.Second {
+			t.Fatalf("metadata wait elapsed = %s, want 90s", elapsed)
+		}
+		if len(transport.addForms) != 1 {
+			t.Fatalf("add requests = %d, want one after metadata became ready", len(transport.addForms))
+		}
+		if elapsed := transport.addTimes[0].Sub(transport.metadataStarted); elapsed != 90*time.Second {
+			t.Fatalf("add request at %s, want 90s", elapsed)
+		}
+		if len(transport.metadataReplies) < 2 ||
+			transport.metadataReplies[0] != http.StatusAccepted ||
+			transport.metadataReplies[len(transport.metadataReplies)-1] != http.StatusOK {
+			t.Fatalf("metadata statuses = %v, want 202 polls ending in 200", transport.metadataReplies)
+		}
+	})
+}
+
+func TestAddSearchResultMetadataTimeoutErrorsAreSafe(t *testing.T) {
+	t.Run("HTTP error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			app, _, transport, id, _, _ := setupSearchAddTest(t, "5.3.0", []int{http.StatusInternalServerError})
+			transport.metadataBody = `{"error":"https://search.example/private?apikey=secret"}`
+			err := app.AddSearchResult(id)
+			if err == nil {
+				t.Fatal("AddSearchResult unexpectedly succeeded on HTTP 500")
+			}
+			text := err.Error()
+			for _, want := range []string{
+				"http error: 500", "phase=metadata", "outcome=http_error",
+				"elapsed=0s", "timeout=1m0s", "polls=1", "status=500",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("HTTP error diagnostic %q missing %q", text, want)
+				}
+			}
+			for _, secret := range []string{"search.example", "apikey", "secret", "https://"} {
+				if strings.Contains(text, secret) {
+					t.Errorf("HTTP error diagnostic %q leaked %q", text, secret)
+				}
+			}
+			var httpErr *HTTPError
+			if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusInternalServerError {
+				t.Errorf("errors.As HTTPError = %v, want status 500", err)
+			}
+			if len(transport.addForms) != 0 {
+				t.Fatalf("add requests = %d, want zero", len(transport.addForms))
+			}
+		})
+	})
+
+	t.Run("unexpected status", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			app, _, transport, id, _, _ := setupSearchAddTest(t, "5.3.0", []int{http.StatusNoContent})
+			err := app.AddSearchResult(id)
+			if err == nil || !strings.Contains(err.Error(), "unexpected metadata HTTP status 204") {
+				t.Fatalf("unexpected status error = %v, want status explanation", err)
+			}
+			text := err.Error()
+			for _, want := range []string{
+				"phase=metadata", "outcome=unexpected_status", "status=204", "elapsed=0s", "timeout=1m0s",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("unexpected status diagnostic %q missing %q", text, want)
+				}
+			}
+			if len(transport.addForms) != 0 {
+				t.Fatalf("add requests = %d, want zero", len(transport.addForms))
+			}
+		})
+	})
+
+	t.Run("transport error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			app, _, transport, id, _, _ := setupSearchAddTest(t, "5.3.0", nil)
+			transport.metadataErr = &url.Error{
+				Op:  "Post",
+				URL: "https://user:pass@qbt.example/api/v2/torrents/fetchMetadata?token=secret",
+				Err: errors.New("dial failed"),
+			}
+			err := app.AddSearchResult(id)
+			if err == nil {
+				t.Fatal("AddSearchResult unexpectedly succeeded on transport failure")
+			}
+			text := err.Error()
+			for _, want := range []string{
+				"metadata request failed", "phase=metadata", "outcome=request_failed",
+				"elapsed=0s", "timeout=1m0s", "polls=1",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("transport diagnostic %q missing %q", text, want)
+				}
+			}
+			for _, secret := range []string{"qbt.example", "user", "pass", "token", "https://"} {
+				if strings.Contains(text, secret) {
+					t.Errorf("transport diagnostic %q leaked %q", text, secret)
+				}
+			}
+			if len(transport.addForms) != 0 {
+				t.Fatalf("add requests = %d, want zero", len(transport.addForms))
+			}
+		})
+	})
+}
+
+func TestAddSearchResultMetadataWaitRespectsParentDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		app, _, transport, id, _, _ := setupSearchAddTest(t, "5.3.0", nil)
+		transport.metadataStarted = time.Now()
+		transport.metadataReadyAfter = 90 * time.Second
+		parent, cancel := context.WithTimeout(app.context(), 5*time.Second)
+		defer cancel()
+		app.Ctx = parent
+		started := time.Now()
+
+		err := app.AddSearchResultWithOptions(id, AddTorrentOptions{MetadataTimeout: 120 * time.Second})
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("parent deadline error = %v, want context deadline", err)
+		}
+		text := err.Error()
+		for _, want := range []string{
+			"phase=metadata", "outcome=parent_timeout", "elapsed=5s", "timeout=2m0s",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("parent deadline diagnostic %q missing %q", text, want)
+			}
+		}
+		if elapsed := time.Since(started); elapsed != 5*time.Second {
+			t.Fatalf("parent deadline elapsed = %s, want 5s", elapsed)
+		}
+		if len(transport.addForms) != 0 {
+			t.Fatalf("add requests = %d, want zero after parent deadline", len(transport.addForms))
+		}
+	})
+}
+
+func TestAddSearchResultMetadataWaitDistinguishesHTTPTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		app, _, transport, id, _, _ := setupSearchAddTest(t, "5.3.0", nil)
+		app.client.httpTimeouts.request = 15 * time.Second
+		transport.metadataHang = true
+		started := time.Now()
+
+		err := app.AddSearchResultWithOptions(id, AddTorrentOptions{MetadataTimeout: 120 * time.Second})
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("HTTP timeout error = %v, want context deadline", err)
+		}
+		text := err.Error()
+		for _, want := range []string{
+			"phase=metadata", "outcome=http_timeout", "elapsed=15s", "timeout=2m0s", "polls=1",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("HTTP timeout diagnostic %q missing %q", text, want)
+			}
+		}
+		if elapsed := time.Since(started); elapsed != 15*time.Second {
+			t.Fatalf("HTTP timeout elapsed = %s, want 15s (shorter than metadata wait)", elapsed)
+		}
+		if len(transport.addForms) != 0 {
+			t.Fatalf("add requests = %d, want zero after HTTP timeout", len(transport.addForms))
+		}
+	})
 }

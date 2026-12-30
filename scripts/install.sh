@@ -113,8 +113,15 @@ download_formats() {
 # Quiet on purpose: a missing compressed asset is expected for older
 # releases, and the caller reports what happened.
 fetch() {
-  curl --fail --location --retry 3 --retry-delay 1 --silent \
-    --output "$2" "$1"
+  local url=$1 output=$2
+  rm -f "$output"
+  # Some curl versions return 0 after --fail --retry when the server answers
+  # 404, so require both curl's status and a nonempty regular output file.
+  if ! curl --fail --location --retry 3 --retry-delay 1 --silent \
+    --output "$output" "$url" || [[ ! -f "$output" || ! -s "$output" ]]; then
+    rm -f "$output"
+    return 1
+  fi
 }
 
 verify_checksum() {

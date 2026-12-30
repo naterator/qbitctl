@@ -246,6 +246,56 @@ fi
 cmp -s "$tmp_dir/verified" "$target" || fail "a missing checksum replaced the installed binary"
 mv "$tmp_dir/gz.sha256" "$latest/$gz.sha256"
 
+# 7b. Some curl versions report success without creating the output file for a
+# missing asset. A missing compressed asset must still fall back to the raw
+# binary after its download is verified, and a missing checksum file must fail.
+real_curl=$(command -v curl)
+curl_shim="$tmp_dir/curl-shim"
+mkdir -p "$curl_shim"
+write_fake_curl() {
+	cat > "$curl_shim/curl" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+	case "\$arg" in
+		"$1") exit 0 ;;
+	esac
+done
+exec "$real_curl" "\$@"
+EOF
+	chmod 0755 "$curl_shim/curl"
+}
+curl_path="$curl_shim:/usr/bin:/bin:/usr/sbin:/sbin"
+missing_format=$gz
+[ -e "$latest/$asset.xz" ] && missing_format="$asset.xz"
+mv "$latest/$missing_format" "$tmp_dir/primary-compressed"
+other_format=
+if [ "$missing_format" != "$gz" ]; then
+	other_format=$gz
+	mv "$latest/$gz" "$tmp_dir/other-compressed"
+fi
+write_fake_curl "http://127.0.0.1:$port/latest/download/$missing_format"
+if ! run_installer "$home" SHELL=/bin/zsh PATH="$curl_path" QBITCTL_NO_MODIFY_PATH=1 \
+	> "$tmp_dir/out" 2>&1; then
+	cat "$tmp_dir/out"
+	fail "installer did not fall back to the raw binary when curl succeeded without writing $missing_format"
+fi
+assert_installed "$target" "latest fixture"
+grep -qF "$missing_format is not available; trying the next format" "$tmp_dir/out" ||
+	fail "installer did not report the missing compressed asset $missing_format"
+grep -F "downloading" "$tmp_dir/out" | tail -1 | grep -qxF "qbitctl-install: downloading $asset" ||
+	fail "curl success without $missing_format did not fall through to the raw binary"
+mv "$tmp_dir/primary-compressed" "$latest/$missing_format"
+[ -z "$other_format" ] || mv "$tmp_dir/other-compressed" "$latest/$other_format"
+
+write_fake_curl "http://127.0.0.1:$port/latest/download/$gz.sha256"
+mv "$latest/$gz.sha256" "$tmp_dir/gz.sha256"
+if run_installer "$home" SHELL=/bin/zsh PATH="$curl_path" QBITCTL_NO_MODIFY_PATH=1 QBITCTL_DOWNLOAD_FORMAT=gz \
+	> "$tmp_dir/out" 2>&1; then
+	fail "installer accepted a checksum download that returned success without a file"
+fi
+cmp -s "$tmp_dir/verified" "$target" || fail "a checksum download without a file replaced the installed binary"
+mv "$tmp_dir/gz.sha256" "$latest/$gz.sha256"
+
 # A corrupt archive whose checksum matches is rejected when it fails to unpack.
 cp "$latest/$gz" "$tmp_dir/good.gz"
 printf 'not gzip data\n' > "$latest/$gz"
